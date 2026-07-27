@@ -773,6 +773,52 @@ app.get('/api/foods/:id/prices', async (req: Request, res: Response) => {
   }
 });
 
+// 6a-ii. Every source photo this food has, plus the saved scan log behind it.
+// Backs MacroEditor's "From your scans" panel: the user reads a nutrition label
+// off the photo by hand, and — when the model's raw output happens to contain
+// label text — fills the form from it in one click.
+//
+// NOTE: the OCR contract (ocr-service/app/models.py <-> frontend/src/types/scan.ts)
+// extracts NO nutrition fields, by design. So there is nothing structured to read
+// here; `raw_text` (the model's unparsed reply, which DOES contain label text
+// whenever a nutrition panel was in frame) is the only source, and the client
+// parses it. Nothing auto-saves — same human-in-the-loop rule as the rest of OCR.
+app.get('/api/foods/:id/scan-images', async (req: Request, res: Response) => {
+  try {
+    const result = await db.query(
+      `SELECT * FROM (
+         SELECT DISTINCT ON (pl.image_id)
+                pl.image_id,
+                i.original_image_id,
+                pl.scraped_at,
+                pl.source,
+                s.name AS store_name,
+                sj.id AS scan_job_id,
+                COALESCE(
+                  sj.result->>'raw_text',
+                  (SELECT sr.raw_text FROM scan_runs sr
+                    WHERE sr.scan_job_id = sj.id AND sr.raw_text IS NOT NULL
+                    ORDER BY sr.was_winner DESC, sr.started_at DESC
+                    LIMIT 1)
+                ) AS raw_text
+         FROM price_logs pl
+         JOIN food_prices fp ON fp.price_log_id = pl.id
+         LEFT JOIN images i ON i.id = pl.image_id
+         -- LEFT, not INNER: a price log whose store was removed/unassigned must
+         -- still surface its photo (same convention as the other by-id reads).
+         LEFT JOIN stores s ON s.id = pl.store_id
+         LEFT JOIN scan_jobs sj ON sj.image_id = pl.image_id
+         WHERE fp.food_id = $1 AND pl.deleted_at IS NULL AND pl.image_id IS NOT NULL
+         ORDER BY pl.image_id, pl.scraped_at DESC
+       ) t ORDER BY t.scraped_at DESC`,
+      [parseInt(req.params.id)]
+    );
+    res.json(result.rows);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 6b. Add Food Price Log manually (e.g. from OCR scanner)
 app.post('/api/foods/:id/prices', async (req: Request, res: Response) => {
   const { id } = req.params;

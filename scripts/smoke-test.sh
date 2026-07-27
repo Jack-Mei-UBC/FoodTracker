@@ -149,6 +149,14 @@ else
   check_code "GET /api/foods/:id/prices (join-table read) responds" 200 \
     "$(http_code "$API/api/foods/$FOOD_ID/prices")"
 
+  # MacroEditor's "From your scans" panel: source photos + the saved scan log
+  # behind each, so a nutrition label can be read/filled without a re-scan.
+  assert_py "GET /api/foods/:id/scan-images returns image rows with scan log" \
+    "$API/api/foods/$FOOD_ID/scan-images" "
+keys = ('image_id','scan_job_id','raw_text','scraped_at')
+ok = isinstance(d, list) and (not d or all(k in d[0] for k in keys))
+sys.exit(0 if ok else 1)"
+
   # A food's CURRENT prices must never include a sale that has already ended —
   # the invariant behind ACTIVE_PRICE_SQL.
   assert_py "GET /api/foods hides expired sale prices" "$API/api/foods" "

@@ -132,6 +132,7 @@ if ($null -eq $sample) {
     Skip "GET /api/foods/:id returns that food with aliases"
     Skip "GET /api/foods/:id exposes display_image_id"
     Skip "GET /api/foods/:id/prices (join-table read) responds"
+    Skip "GET /api/foods/:id/scan-images returns image rows with scan log"
 } else {
     Check "food items expose latest_prices + nutrition + aliases" (
         (HasProp $sample 'latest_prices') -and (HasProp $sample 'nutrition') -and (HasProp $sample 'aliases'))
@@ -152,6 +153,20 @@ if ($null -eq $sample) {
         Get-Json "$API/api/foods/$($sample.id)/prices" | Out-Null
         Check "GET /api/foods/:id/prices (join-table read) responds" $true
     } catch { Check "GET /api/foods/:id/prices (join-table read) responds" $false }
+
+    # MacroEditor's "From your scans" panel: source photos + the saved scan log
+    # behind each, so a nutrition label can be read/filled without a re-scan.
+    try {
+        # NOTE (see the object[] comment above): do NOT wrap in @() — that nests
+        # the array. A 1-element JSON array also arrives unrolled to a bare
+        # object, so normalize to "the first row, or $null when empty".
+        $scanImgs = Get-Json "$API/api/foods/$($sample.id)/scan-images"
+        $firstImg = if ($scanImgs -is [array]) { $scanImgs[0] } else { $scanImgs }
+        $rowOk = ($null -eq $firstImg) -or (
+            (HasProp $firstImg 'image_id') -and (HasProp $firstImg 'scan_job_id') -and
+            (HasProp $firstImg 'raw_text') -and (HasProp $firstImg 'scraped_at'))
+        Check "GET /api/foods/:id/scan-images returns image rows with scan log" $rowOk
+    } catch { Check "GET /api/foods/:id/scan-images returns image rows with scan log" $false }
 }
 
 # --- Backend: diary totals include macro + micronutrient sums ---------------
