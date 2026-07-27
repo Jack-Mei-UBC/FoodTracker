@@ -2,8 +2,9 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { NutritionFacts, nutrientsPer100 } from '../lib/nutrition';
+import { NutritionFacts, nutrientsPer100, ScaledNutrients } from '../lib/nutrition';
 import { canonicalUnitPrice, normalizeUnit } from '../lib/units';
+import { computeEfficiency } from '../lib/efficiency';
 import PriceEditor from '../components/PriceEditor';
 import MacroEditor from '../components/MacroEditor';
 import Modal from '../components/Modal';
@@ -15,7 +16,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { useToast } from '../components/StatusToast';
 import { Checkbox } from '../components/ui/checkbox';
 import { Input } from '../components/ui/input';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger, DropdownMenuCheckboxItem, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuSeparator } from '../components/ui/dropdown-menu';
 import FoodIconPicker from '../components/FoodIconPicker';
+import ReviewItems, { RawItem } from '../components/ReviewItems';
 
 // Interfaces based on database schema
 interface LatestPrice {
@@ -82,6 +85,101 @@ interface PriceEfficiency {
   worst_store: string;
 }
 
+// One precomputed row of the inventory table — see the `rows` useMemo below.
+// Hoisted to module scope (rather than declared inside the component, as it
+// used to be) so OPTIONAL_COLUMNS can reference it.
+interface Row {
+  food: FoodItem;
+  best: { value: number; label: string } | null; // cheapest canonical unit price
+  storeCount: number;
+  hasSale: boolean;
+  kcal: number | null;      // per 100 g/ml when convertible, else per serving
+  kcalLabel: string;        // the basis that kcal is expressed in
+  updated: number | null;   // most recent price timestamp
+  haystack: string;         // lowercased name + barcode + description + aliases
+  per100: (ScaledNutrients & { label: string }) | null; // facts scaled to 100 g/ml
+  costPer100gProtein: number | null; // $ per 100g of protein delivered — lower = more protein-efficient
+  costPer1000Kcal: number | null;    // $ per 1000 kcal delivered
+  proteinPer100Kcal: number | null;  // g protein per 100 kcal — price-independent protein density
+}
+
+// ── Optional columns ──────────────────────────────────────────────────────────
+// The 6 core columns (product/category/price/stores/kcal/updated) below stay
+// hardcoded — their cells are bespoke (thumbnails, sale badges, store names)
+// and genericizing them would buy nothing. This registry governs only the
+// TOGGLEABLE columns (picked via the "Columns" button), so a new one is a
+// registry entry, not a table-layout change.
+interface OptionalColumn {
+  key: string;
+  label: string;
+  group: 'Efficiency' | 'Nutrition' | 'Details';
+  value: (r: Row) => number | string | null; // sort key; null always sorts last
+  render: (r: Row) => React.ReactNode;
+  preferredDir: 'asc' | 'desc'; // direction on first click — "best value first"
+}
+
+const numCell = (v: number | null, digits: number, suffix: string) =>
+  v != null ? <span className="font-mono text-slate-300">{v.toFixed(digits)}{suffix}</span> : <span className="text-slate-600">—</span>;
+
+const OPTIONAL_COLUMNS: OptionalColumn[] = [
+  // Efficiency — "how protein-efficient is this food", split into the two
+  // questions that answer that: how CHEAP the protein is (needs price +
+  // nutrition, so it's blank for most rows until both are on file) vs how
+  // protein-RICH the food is (nutrition only, no price needed).
+  {
+    key: 'protein-cost', label: '$/100g protein', group: 'Efficiency', preferredDir: 'asc',
+    value: r => r.costPer100gProtein,
+    render: r => r.costPer100gProtein != null
+      ? <span className="font-mono font-bold text-emerald-300">${r.costPer100gProtein.toFixed(2)}</span>
+      : <span className="text-slate-600">—</span>,
+  },
+  {
+    key: 'protein-density', label: 'Protein /100kcal', group: 'Efficiency', preferredDir: 'desc',
+    value: r => r.proteinPer100Kcal,
+    render: r => numCell(r.proteinPer100Kcal, 1, 'g'),
+  },
+  {
+    key: 'calorie-cost', label: '$/1000kcal', group: 'Efficiency', preferredDir: 'asc',
+    value: r => r.costPer1000Kcal,
+    render: r => r.costPer1000Kcal != null
+      ? <span className="font-mono text-slate-300">${r.costPer1000Kcal.toFixed(2)}</span>
+      : <span className="text-slate-600">—</span>,
+  },
+  // Nutrition — per 100 g/ml, same basis as the core kcal /100 column.
+  { key: 'protein-100', label: 'Protein /100', group: 'Nutrition', preferredDir: 'desc',
+    value: r => r.per100?.protein_g ?? null, render: r => numCell(r.per100?.protein_g ?? null, 1, 'g') },
+  { key: 'carbs-100', label: 'Carbs /100', group: 'Nutrition', preferredDir: 'desc',
+    value: r => r.per100?.carbs_g ?? null, render: r => numCell(r.per100?.carbs_g ?? null, 1, 'g') },
+  { key: 'fat-100', label: 'Fat /100', group: 'Nutrition', preferredDir: 'desc',
+    value: r => r.per100?.fat_g ?? null, render: r => numCell(r.per100?.fat_g ?? null, 1, 'g') },
+  // Details — data already on the food row, just not shown by default.
+  { key: 'unit', label: 'Unit', group: 'Details', preferredDir: 'asc',
+    value: r => r.food.unit, render: r => <span className="text-slate-400">{r.food.unit}</span> },
+  { key: 'usable-pct', label: 'Usable %', group: 'Details', preferredDir: 'asc',
+    value: r => Number(r.food.usable_pct), render: r => numCell(Number(r.food.usable_pct), 0, '%') },
+  { key: 'density', label: 'Density', group: 'Details', preferredDir: 'asc',
+    value: r => Number(r.food.density), render: r => numCell(Number(r.food.density), 2, ' kg/L') },
+  { key: 'barcode', label: 'Barcode', group: 'Details', preferredDir: 'asc',
+    value: r => r.food.barcode, render: r => <span className="font-mono text-slate-500">{r.food.barcode || '—'}</span> },
+];
+
+const OPTIONAL_COLUMN_MAP = new Map(OPTIONAL_COLUMNS.map(c => [c.key, c]));
+const OPTIONAL_COLUMN_STORAGE_KEY = 'ft.dashboard.columns';
+// Shown out of the box so the protein-efficiency ask this was built for is
+// visible without hunting through the picker; every other optional column is
+// opt-in. protein-100 (raw g/100g — populated far more often than the cost
+// column, which additionally needs a computable price) rides along since it
+// answers "how protein-rich is this food", independent of "how cheap is it".
+const DEFAULT_VISIBLE_COLUMNS = ['protein-cost', 'protein-100'];
+
+// Passed as ReviewItems' `items` prop for the manual-add panel below. MUST be
+// referentially stable (module-scope, not `[]` inline) — ReviewItems' catalog-
+// match effect depends on `[items, confidence]` by reference, so a fresh array
+// literal on every dashboard re-render would silently wipe out any rows the
+// user had already typed in via "Add Item" every time the page re-rendered for
+// an unrelated reason (typing in search, a filter toggling, etc.).
+const EMPTY_MANUAL_ITEMS: RawItem[] = [];
+
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 
 // The catalog is loaded ONCE per page load (GET /api/foods with no `limit` →
@@ -91,8 +189,10 @@ const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 // can be honest: server-side paging would sort just the rows already on screen.
 const PAGE_SIZES = [25, 50, 100, 0] as const; // 0 = show all
 
-// Sortable columns. `get` returns a comparable primitive (or null to sort last).
-type SortKey = 'name' | 'category' | 'price' | 'stores' | 'kcal' | 'updated';
+// Sortable columns: the 6 core keys, plus any OPTIONAL_COLUMNS key (a plain
+// `string`, via the `(string & {})` trick, so the core literals still get
+// autocomplete while an arbitrary registry key still type-checks).
+type SortKey = 'name' | 'category' | 'price' | 'stores' | 'kcal' | 'updated' | (string & {});
 
 // A clickable, sort-indicating column header. The arrow shows only on the active
 // column; inactive ones show a dimmed one on hover so the affordance is findable.
@@ -143,10 +243,26 @@ export default function Dashboard() {
   // Extra filters the old card grid couldn't express.
   const [onlyPriced, setOnlyPriced] = useState(false);
   const [onlySale, setOnlySale] = useState(false);
+  // Which OPTIONAL_COLUMNS keys are shown, persisted across reloads.
+  //
+  // MUST start as DEFAULT_VISIBLE_COLUMNS unconditionally, matching what the
+  // server renders — this page is SSR'd (a 'use client' component still
+  // renders on the server for the initial HTML), and `window` doesn't exist
+  // there, so the server's table header always has the default column set.
+  // Reading localStorage inside the useState initializer (the previous code)
+  // reads a DIFFERENT value on the client's first render whenever a browser
+  // has ever saved something else, so the client's initial table header count
+  // disagreed with the server-rendered HTML — a real hydration mismatch, not
+  // a false alarm. The stored value is applied in the effect below instead,
+  // which only ever runs after mount (i.e. after hydration has already
+  // reconciled against matching HTML), so it's a normal post-mount update.
+  const [visibleColumns, setVisibleColumns] = useState<string[]>(DEFAULT_VISIBLE_COLUMNS);
 
   // Forms State
-  const [newFood, setNewFood] = useState({ name: '', barcode: '', description: '', category: 'Grocery', unit: 'each' });
   const [newStore, setNewStore] = useState({ name: '', location: '', logo_url: '' });
+  // Replaces the old bare Quick Add form — toggles the same review/audit grid
+  // ReviewItems.tsx uses for scan/scrape review, in its manual-entry mode.
+  const [showManualAdd, setShowManualAdd] = useState(false);
   const [scrapeRequest, setScrapeRequest] = useState({ storeId: '', query: '', postalCode: '' });
   const [cocowestRequest, setCocowestRequest] = useState({ storeId: '', url: '' });
   
@@ -214,21 +330,51 @@ export default function Dashboard() {
     setPage(0);
   }, [searchQuery, selectedCategory, onlyPriced, onlySale, pageSize, sortKey, sortDir]);
 
+  // Apply a previously-saved column set AFTER mount (post-hydration) — see the
+  // comment on visibleColumns' declaration for why this can't happen during
+  // the initial render. `columnsHydrated` gates the write effect below so it
+  // never fires with the still-default value before this read has landed.
+  //
+  // This MUST be a state flag, not a ref: Next.js dev mode runs under React
+  // StrictMode, which double-invokes effects on mount. A ref flips
+  // synchronously and out-of-band with rendering, so a "skip the first write"
+  // ref-guard sees itself already flipped on the SECOND of those two
+  // back-to-back invocations (neither of which has actually re-rendered/
+  // committed yet) and lets the write through anyway — still using the stale
+  // default `visibleColumns` closure — clobbering a real stored preference
+  // with the default. State only takes effect via a real render/commit, so
+  // the write effect's dependency on `columnsHydrated` can't observe "true"
+  // until a render has actually happened with the hydrated value alongside it.
+  const [columnsHydrated, setColumnsHydrated] = useState(false);
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(OPTIONAL_COLUMN_STORAGE_KEY);
+      if (raw != null) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setVisibleColumns(parsed.filter((k): k is string => typeof k === 'string'));
+      }
+    } catch { /* keep the default */ }
+    setColumnsHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!columnsHydrated) return;
+    try { window.localStorage.setItem(OPTIONAL_COLUMN_STORAGE_KEY, JSON.stringify(visibleColumns)); } catch { /* private mode etc — the picker still works this session */ }
+  }, [columnsHydrated, visibleColumns]);
+
+  // If the column currently sorted on gets hidden, fall back to Name rather
+  // than silently sorting on a column no longer in the table.
+  useEffect(() => {
+    if (OPTIONAL_COLUMN_MAP.has(sortKey) && !visibleColumns.includes(sortKey)) {
+      setSortKey('name'); setSortDir('asc');
+    }
+  }, [visibleColumns, sortKey]);
+
   // ── Derived table data (cache → filter → sort → page) ─────────────────────
 
   // Precompute the sortable/searchable fields once per catalog load so the
-  // filter+sort passes stay cheap even at a few thousand rows.
-  interface Row {
-    food: FoodItem;
-    best: { value: number; label: string } | null; // cheapest canonical unit price
-    storeCount: number;
-    hasSale: boolean;
-    kcal: number | null;      // per 100 g/ml when convertible, else per serving
-    kcalLabel: string;        // the basis that kcal is expressed in
-    updated: number | null; // most recent price timestamp
-    haystack: string;       // lowercased name + barcode + description + aliases
-  }
-
+  // filter+sort passes stay cheap even at a few thousand rows. (Row itself is
+  // declared at module scope — see above — so OPTIONAL_COLUMNS can reference it.)
   const rows = useMemo<Row[]>(() => foods.map(food => {
     const prices = food.latest_prices ?? [];
     let best: { value: number; label: string } | null = null;
@@ -248,6 +394,9 @@ export default function Dashboard() {
     // each label's serving; a serving that can't be converted (counted in
     // `each`) falls back to per-serving and says so in its title.
     const per100 = food.nutrition ? nutrientsPer100(food.nutrition, food.unit) : null;
+    // Reuses `best` (the same canonical price the Best-price column shows) so
+    // the efficiency columns can never disagree with it — see efficiency.ts.
+    const eff = computeEfficiency(food.nutrition, food.unit, food.density, best);
     return {
       food,
       best,
@@ -264,8 +413,24 @@ export default function Dashboard() {
         food.name, food.barcode ?? '', food.description ?? '',
         ...(food.aliases ?? []).map(a => a.alias),
       ].join(' ').toLowerCase(),
+      per100,
+      costPer100gProtein: eff.costPer100gProtein,
+      costPer1000Kcal: eff.costPer1000Kcal,
+      proteinPer100Kcal: eff.proteinPer100Kcal,
     };
   }), [foods]);
+
+  // How many rows actually have data for each optional column — shown in the
+  // picker so e.g. "$/100g protein" doesn't read as broken when most rows are
+  // blank; it's a genuine coverage gap (needs both price AND nutrition on
+  // file), not a bug.
+  const columnCoverage = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const col of OPTIONAL_COLUMNS) {
+      counts.set(col.key, rows.reduce((n, r) => n + (col.value(r) != null ? 1 : 0), 0));
+    }
+    return counts;
+  }, [rows]);
 
   // Category chips reflect what's actually in the loaded catalog.
   const categoryChips = useMemo(
@@ -294,6 +459,9 @@ export default function Dashboard() {
         case 'stores': return r.storeCount;
         case 'kcal': return r.kcal;
         case 'updated': return r.updated;
+        // Any non-core key must be an OPTIONAL_COLUMNS entry — see toggleColumn,
+        // which is the only place a foreign key could otherwise reach sortKey.
+        default: return OPTIONAL_COLUMN_MAP.get(sortKey)?.value(r) ?? null;
       }
     };
     // Copy before sorting — never mutate the memoized filter output.
@@ -318,11 +486,19 @@ export default function Dashboard() {
 
   // Clicking a header sorts by it; clicking the active one flips direction.
   // Text columns start ascending (A→Z); numeric ones start descending
-  // (most expensive / most stores / newest first), which is what you usually want.
+  // (most expensive / most stores / newest first), which is what you usually
+  // want. Optional columns (registry) declare their own `preferredDir` instead —
+  // e.g. $/100g protein starts ascending ("cheapest protein first"), the
+  // opposite of the numeric-defaults-to-desc rule the core columns use.
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) { setSortDir(d => (d === 'asc' ? 'desc' : 'asc')); return; }
     setSortKey(key);
-    setSortDir(key === 'name' || key === 'category' ? 'asc' : 'desc');
+    const optional = OPTIONAL_COLUMN_MAP.get(key);
+    setSortDir(optional ? optional.preferredDir : (key === 'name' || key === 'category' ? 'asc' : 'desc'));
+  };
+
+  const toggleColumn = (key: string) => {
+    setVisibleColumns(cols => cols.includes(key) ? cols.filter(k => k !== key) : [...cols, key]);
   };
 
   // Fetch price details when food is selected
@@ -454,31 +630,6 @@ export default function Dashboard() {
 
   // Nutrition facts are edited through the shared <MacroEditor> popup.
 
-  // Add a food item via POST
-  const handleAddFood = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newFood.name) return;
-
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/foods`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newFood)
-      });
-      if (res.ok) {
-        showToast(`Product "${newFood.name}" added successfully!`);
-        setNewFood({ name: '', barcode: '', description: '', category: 'Grocery', unit: 'each' });
-        fetchFoods();
-      } else {
-        const data = await res.json();
-        showToast(data.error || 'Failed to add food', 'error');
-      }
-    } catch (err: any) {
-      console.error(err);
-      showToast("Failed to add food. Connection error.", "error");
-    }
-  };
-
   // Add a store via POST
   const handleAddStore = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -567,9 +718,6 @@ export default function Dashboard() {
     }
   };
 
-  // Static category list for the quick-add form (works even on an empty/fresh DB).
-  const categories = ['All', 'Fruits', 'Vegetables', 'Dairy', 'Bakery', 'Pantry', 'Meat', 'Beverages', 'Other'];
-
   return (
     <div data-loc="page.dashboard" className="space-y-8 relative">
 
@@ -634,14 +782,16 @@ export default function Dashboard() {
         </Card>
       </div>
 
-      {/* ═══ Section: Main grid — left = scrapers · efficiency · admin, right = inventory ═══ */}
-      <div data-loc="dashboard.main-grid" className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+      {/* ═══ Section: Main grid — tools row (scrapers · efficiency · admin), then full-width inventory ═══ */}
+      <div data-loc="dashboard.main-grid" className="space-y-8">
 
-        {/* Left Column (Scraper controller and high discrepancy highlights) */}
-        <div className="lg:col-span-1 space-y-8">
+        {/* Tools row — scraper controllers, price-spread highlights, admin.
+            Full-width responsive grid now, instead of a fixed 1/3 sidebar that
+            permanently starved the inventory table below of horizontal room. */}
+        <div data-loc="dashboard.tools-grid" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
 
-          {/* Dispatch Web Scraper Pipeline */}
-          <Card data-loc="dashboard.scraper-flipp" className="p-6 space-y-4">
+        {/* Dispatch Web Scraper Pipeline */}
+        <Card data-loc="dashboard.scraper-flipp" className="p-6 space-y-4">
             <div className="flex items-center space-x-2">
               <span className="w-2 h-2 rounded-full bg-violet-400 animate-pulse" />
               <h2 className="text-lg font-bold text-white">Scrape Flyer Deals</h2>
@@ -808,9 +958,9 @@ export default function Dashboard() {
 
         </div>
 
-        {/* Right Column: Inventory database logs */}
-        <div data-loc="dashboard.inventory" className="lg:col-span-2 space-y-6">
-          
+        {/* Inventory database logs — full width now, not squeezed to 2/3 next to the tools sidebar. */}
+        <div data-loc="dashboard.inventory" className="space-y-6">
+
           {/* Filtering and search header */}
           <div className="flex flex-col sm:flex-row gap-4 items-center justify-between">
             {/* Search Input */}
@@ -846,6 +996,44 @@ export default function Dashboard() {
                 <Checkbox checked={onlySale} onCheckedChange={c => setOnlySale(c === true)} />
                 On sale
               </label>
+
+              {/* Optional-column picker — see OPTIONAL_COLUMNS above. */}
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={<Button variant="outline" size="sm" className="rounded-xl text-[11px]" />}
+                  data-loc="dashboard.column-picker"
+                >
+                  Columns{visibleColumns.length > 0 ? ` (${visibleColumns.length})` : ''}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="max-h-96 overflow-y-auto">
+                  {(['Efficiency', 'Nutrition', 'Details'] as const).map((group, i) => (
+                    <React.Fragment key={group}>
+                      {i > 0 && <DropdownMenuSeparator />}
+                      {/* GroupLabel requires a Group ancestor (Base UI throws
+                          "MenuGroupContext is missing" otherwise) — the label
+                          and its items must share one DropdownMenuGroup. */}
+                      <DropdownMenuGroup>
+                        <DropdownMenuLabel>{group}</DropdownMenuLabel>
+                        {OPTIONAL_COLUMNS.filter(c => c.group === group).map(col => {
+                          const covered = columnCoverage.get(col.key) ?? 0;
+                          return (
+                            <DropdownMenuCheckboxItem
+                              key={col.key}
+                              checked={visibleColumns.includes(col.key)}
+                              onCheckedChange={() => toggleColumn(col.key)}
+                            >
+                              {col.label}
+                              <span className="ml-1.5 text-slate-500 font-normal">
+                                · {covered}/{rows.length}
+                              </span>
+                            </DropdownMenuCheckboxItem>
+                          );
+                        })}
+                      </DropdownMenuGroup>
+                    </React.Fragment>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
 
             {/* Category Filter */}
@@ -864,41 +1052,29 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Add Food Input */}
-          <form onSubmit={handleAddFood} className="p-4 bg-slate-900/40 border border-white/5 rounded-2xl flex flex-col md:flex-row gap-3">
-            <Input
-              type="text"
-              placeholder="Add product (e.g. Fresh Gala Apples)"
-              value={newFood.name}
-              onChange={(e) => setNewFood({ ...newFood, name: e.target.value })}
-              className="flex-1 rounded-xl"
+          {/* Add products — the same review/audit grid ReviewItems.tsx uses for
+              scan/scrape review (manual-entry mode: no photo, no scan job),
+              instead of the old bare name/barcode/category/unit form. */}
+          {showManualAdd ? (
+            <ReviewItems
+              items={EMPTY_MANUAL_ITEMS}
+              manualEntry
+              source="manual"
+              label="Add products manually"
+              notify={showToast}
+              onCommitted={() => { setShowManualAdd(false); fetchFoods(); }}
+              onDiscard={() => setShowManualAdd(false)}
             />
-            <Input
-              type="text"
-              placeholder="Barcode (Optional)"
-              value={newFood.barcode}
-              onChange={(e) => setNewFood({ ...newFood, barcode: e.target.value })}
-              className="w-full md:w-32 rounded-xl"
-            />
-            <Select value={newFood.category} onValueChange={v => v && setNewFood({ ...newFood, category: v })}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {categories.filter(c => c !== 'All').map(c => (
-                  <SelectItem key={c} value={c}>{c}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Input
-              type="text"
-              placeholder="Unit (e.g. lb)"
-              value={newFood.unit}
-              onChange={(e) => setNewFood({ ...newFood, unit: e.target.value })}
-              className="w-full md:w-20 rounded-xl"
-            />
-            <Button type="submit" className="rounded-xl">
-              Quick Add
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setShowManualAdd(true)}
+              className="w-full rounded-2xl border-dashed border-white/10 py-6 text-slate-400 hover:text-white hover:border-violet-500/50"
+            >
+              + Add Products
             </Button>
-          </form>
+          )}
 
           {/* ═══ Section: Inventory table ═══ */}
           <Card data-loc="dashboard.inventory-table" className="rounded-2xl overflow-hidden">
@@ -920,10 +1096,15 @@ export default function Dashboard() {
                       <SortHeader label="Stores" col="stores" sortKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-3 hidden md:table-cell" numeric />
                       <SortHeader label="kcal /100" col="kcal" sortKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-3 hidden lg:table-cell" numeric />
                       <SortHeader label="Last price" col="updated" sortKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-3 hidden lg:table-cell" numeric />
+                      {/* Optional columns — see OPTIONAL_COLUMNS / the Columns picker above. */}
+                      {OPTIONAL_COLUMNS.filter(c => visibleColumns.includes(c.key)).map(col => (
+                        <SortHeader key={col.key} label={col.label} col={col.key} sortKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-3" numeric />
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {pagedRows.map(({ food, best, storeCount, hasSale, kcal, kcalLabel, updated }) => {
+                    {pagedRows.map(row => {
+                      const { food, best, storeCount, hasSale, kcal, kcalLabel, updated } = row;
                       const cheapest = (food.latest_prices ?? []).find(p => {
                         const c = canonicalUnitPrice(Number(p.price), p.amount != null ? Number(p.amount) : null, p.amount_unit, food.density);
                         return best != null && c != null && c.value === best.value;
@@ -1006,6 +1187,11 @@ export default function Dashboard() {
                           <td className="px-3 hidden lg:table-cell text-[10px] text-slate-500 whitespace-nowrap">
                             {updated != null ? new Date(updated).toLocaleDateString() : '—'}
                           </td>
+
+                          {/* Optional columns — see OPTIONAL_COLUMNS / the Columns picker above. */}
+                          {OPTIONAL_COLUMNS.filter(c => visibleColumns.includes(c.key)).map(col => (
+                            <td key={col.key} className="px-3 text-right whitespace-nowrap">{col.render(row)}</td>
+                          ))}
                         </tr>
                       );
                     })}
@@ -1063,7 +1249,7 @@ export default function Dashboard() {
       {selectedFoodDetails && (
         <Modal
           onClose={() => setSelectedFoodDetails(null)}
-          maxWidth="max-w-2xl"
+          maxWidth="max-w-none sm:max-w-none w-[80vw]"
           dataLoc="modal.price-history"
         >
             <div className="flex items-start gap-4">

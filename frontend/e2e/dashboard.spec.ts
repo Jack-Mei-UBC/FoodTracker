@@ -149,15 +149,46 @@ test('the On sale checkbox filters down to actively-discounted foods', async ({ 
   await expect(rows(page).first()).toContainText(DRUMSTICKS.name);
 });
 
-test('the Add Food category Select opens, lists options, and picks one', async ({ page }) => {
-  // Phase 3 M3 replaced the native <select> here with Base UI's Select, which
-  // portals its listbox to <body> — this guards that the portal wiring and
-  // value/onValueChange plumbing actually work, not just that the page renders.
+test('+ Add Products opens the ReviewItems manual-entry grid and commits a new food', async ({ page, request }) => {
+  // The dashboard's old bare Quick Add form (name/barcode/category-select/unit)
+  // was replaced with the same review/audit grid ReviewItems.tsx uses for
+  // scan/scrape review, in its manualEntry mode — this covers the swap.
   await page.goto('/');
-  const trigger = page.locator('form:has(input[placeholder="Add product (e.g. Fresh Gala Apples)"]) [role="combobox"]');
-  await trigger.click();
-  const option = page.getByRole('option', { name: 'Meat', exact: true });
-  await expect(option).toBeVisible();
-  await option.click();
-  await expect(trigger).toContainText('Meat');
+  await page.getByRole('button', { name: '+ Add Products' }).click();
+
+  const panel = page.locator('[data-loc="component.review-items"]');
+  await expect(panel).toBeVisible();
+  await expect(panel.getByRole('heading', { name: 'Review Extracted Items' })).toBeVisible();
+
+  await panel.getByRole('button', { name: 'Add Item' }).click();
+
+  // The freshly-added row starts flagged (needsReview) and renders its simple
+  // name+price card first in DOM order, ahead of the full grid table — hence
+  // `.first()` rather than a role/label lookup (these are bare inputs, no
+  // aria-label, matching the review grid's dense-cell convention).
+  const uniqueName = `Fixture Manual Add ${Date.now()}`;
+  await panel.locator('input[type="text"]').first().fill(uniqueName);
+  await panel.locator('input[type="number"]').first().fill('4.99');
+  // Exact + .first(): the row's own "Approve" button, the Badge in the main
+  // grid's Status cell also reading "Approve", and the disabled commit
+  // button's "Approve 1 Item First" all match a loose name filter.
+  await panel.getByRole('button', { name: 'Approve', exact: true }).first().click();
+  await panel.getByRole('button', { name: 'Save & Log Prices' }).click();
+
+  // Commit succeeding closes the panel and the dashboard refetches — the new
+  // food must be visible in the inventory table afterward.
+  await expect(panel).toHaveCount(0);
+  await search(page).fill(uniqueName);
+  await expect(rows(page).first()).toContainText(uniqueName);
+
+  // Clean up — archive what this test created so repeated local runs don't
+  // pile up rows in the dev catalog. No hard-delete endpoint exists (foods are
+  // never hard-deleted, per CLAUDE.md); archive is the same soft-delete
+  // convention every other bulk action in the app uses.
+  const api = process.env.API || 'http://127.0.0.1:4000';
+  const foods = await (await request.get(`${api}/api/foods`)).json();
+  const created = foods.find((f: any) => f.name === uniqueName);
+  if (created) {
+    await request.post(`${api}/api/foods/bulk`, { data: { ids: [created.id], action: 'archive' } });
+  }
 });
